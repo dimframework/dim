@@ -7,6 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **BREAKING: `TokenStore` mendapat method `RevokeSession(ctx, userID, sessionID, tokenHash)`.** Implementasi `TokenStore` milik aplikasi harus menambahkannya. `DatabaseTokenStore` dan `MockTokenStore` sudah mengimplementasikannya. `AuthService.Logout` kini memakainya, bukan `RevokeRefreshToken`.
+- **`RefreshToken.SessionID`** menyimpan claim `sid` refresh token. `Login` dan `RefreshToken` mengisinya, dan token hasil rotasi mewarisi `sid` pendahulunya, sehingga satu sesi menjadi satu garis token. Field ini tidak ikut diserialisasi ke JSON.
+- **Migrasi bawaan versi 7 (`add_refresh_tokens_session_id`)** menambah kolom `session_id` ke `refresh_tokens`, dan ikut terdaftar di `GetTokenMigrations`. Baris lama bernilai `NULL`. Jalankan `migrate` sesudah memperbarui, karena `SaveRefreshToken` menulis kolom ini. Versi 7 bertabrakan dengan migrasi aplikasi yang memakai versi integer `7`, sama seperti versi 6.
+
+### Fixed
+- **Logout yang berlomba dengan refresh tidak lagi meninggalkan refresh token baru yang hidup.** Closes [#35](https://github.com/dimframework/dim/issues/35).
+  - Sebelumnya `Logout` hanya mencabut token yang dipegang klien, tanpa kunci `users`. Bila refresh atas sesi yang sama commit lebih dulu, logout mengenai token lama yang sudah dirotasi dan token barunya tetap hidup.
+  - `RevokeSession` mengikuti kontrak pencabut dari #33: di PostgreSQL, baris `users` dikunci `FOR NO KEY UPDATE`, lalu semua token aktif milik User itu dengan `session_id` yang sama (atau `token_hash` yang dipegang klien) dicabut di transaksi yang sama. Logout yang menang lebih dulu membuat rotasi menunggu lalu gagal dengan 401. Rotasi yang menang lebih dulu membuat logout menunggu, lalu token barunya ikut dicabut.
+  - **Dampak perilaku**: logout hanya mencabut sesi itu. Sesi lain milik User yang sama, di perangkat lain, tidak tersentuh. Logout dengan refresh token yang sudah dirotasi kini ikut mencabut token turunannya. Sebelumnya logout seperti itu tidak berefek pada sesi yang masih hidup.
+  - Token yang tersimpan sebelum migrasi versi 7 tidak punya `session_id`. Logout dengan token seperti itu tetap mencabutnya lewat hash-nya, dan token turunannya yang lahir sesudah pembaruan ikut tercabut lewat claim `sid`.
+
 ---
 
 ## [v0.16.0] - 2026-11-29

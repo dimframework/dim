@@ -165,6 +165,7 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 	refreshTokenEntity := &RefreshToken{
 		UserID:    user.GetID(),
 		TokenHash: refreshTokenHash,
+		SessionID: sessionID,
 		ExpiresAt: time.Now().Add(7 * 24 * time.Hour).UTC().Truncate(time.Second),
 	}
 
@@ -250,6 +251,7 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshTokenStr string) 
 	newRefreshTokenEntity := &RefreshToken{
 		UserID:    user.GetID(),
 		TokenHash: newRefreshTokenHash,
+		SessionID: sessionID,
 		ExpiresAt: time.Now().Add(7 * 24 * time.Hour).UTC().Truncate(time.Second),
 	}
 
@@ -363,14 +365,16 @@ func (s *AuthService) ResetPassword(ctx context.Context, resetTokenStr, newPassw
 // Logout mengeluarkan pengguna dengan membatalkan (revoke) refresh token mereka.
 // Karena kita menggunakan Session ID (sid), kita juga mem-blacklist sid tersebut
 // agar Access Token yang masih hidup (yang memiliki sid sama) ikut tidak valid.
+// Semua refresh token sesi itu dicabut lewat TokenStore.RevokeSession, termasuk
+// token yang lahir dari refresh yang berlomba dengan logout. Sesi lain milik
+// pengguna yang sama tidak tersentuh.
 func (s *AuthService) Logout(ctx context.Context, refreshTokenStr string) error {
 	if refreshTokenStr == "" {
 		return NewAppError("Refresh token diperlukan", 400)
 	}
 
-	// 1. Dapatkan Session ID dari Refresh Token
-	// Kita abaikan userID karena tidak digunakan disini
-	_, sid, err := s.tokenManager.VerifyRefreshToken(refreshTokenStr)
+	// 1. Dapatkan User ID dan Session ID dari Refresh Token
+	userID, sid, err := s.tokenManager.VerifyRefreshToken(refreshTokenStr)
 	if err != nil {
 		// Log internal error jika logger tersedia
 		if s.logger != nil {
@@ -393,9 +397,9 @@ func (s *AuthService) Logout(ctx context.Context, refreshTokenStr string) error 
 		}
 	}
 
-	// 3. Revoke refresh token (Standard Procedure)
+	// 3. Revoke all refresh tokens of this session
 	refreshTokenHash := GenerateTokenHash(refreshTokenStr)
-	if err := s.tokenStore.RevokeRefreshToken(ctx, refreshTokenHash); err != nil {
+	if err := s.tokenStore.RevokeSession(ctx, userID, sid, refreshTokenHash); err != nil {
 		return NewAppError("Gagal logout", 500)
 	}
 

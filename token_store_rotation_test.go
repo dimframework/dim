@@ -375,3 +375,231 @@ func TestDatabaseTokenStore_SQLite_RotateAndResetPassword(t *testing.T) {
 		t.Errorf("%d token hidup sesudah ResetPassword", n)
 	}
 }
+
+const (
+	logoutTestSession = "session-logout"
+	otherTestSession  = "session-other"
+)
+
+func saveTestSessionToken(t *testing.T, store *DatabaseTokenStore, hash, sessionID string) {
+	t.Helper()
+	token := newTestRefreshToken(hash)
+	token.SessionID = sessionID
+	if err := store.SaveRefreshToken(context.Background(), token); err != nil {
+		t.Fatalf("SaveRefreshToken: %v", err)
+	}
+}
+
+func newTestSessionToken(hash string) *RefreshToken {
+	token := newTestRefreshToken(hash)
+	token.SessionID = logoutTestSession
+	return token
+}
+
+func liveSessionTokens(t *testing.T, db Database, sessionID string) int {
+	t.Helper()
+	var n int
+	err := db.QueryRow(context.Background(),
+		db.Rebind("SELECT count(*) FROM refresh_tokens WHERE session_id = $1 AND revoked_at IS NULL"), sessionID).Scan(&n)
+	if err != nil {
+		t.Fatalf("hitung token hidup sesi %s: %v", sessionID, err)
+	}
+	return n
+}
+
+func assertLogoutRoundState(t *testing.T, db Database, round int) {
+	t.Helper()
+	if n := liveSessionTokens(t, db, logoutTestSession); n != 0 {
+		t.Fatalf("putaran %d: %d token sesi hidup sesudah logout commit", round, n)
+	}
+	if n := liveSessionTokens(t, db, otherTestSession); n != 1 {
+		t.Fatalf("putaran %d: %d token sesi lain hidup, harus 1", round, n)
+	}
+}
+
+// Logout mengunci users lebih dulu. Logout ditahan di tengah jalan oleh
+// transaksi lain yang mengunci baris token lama, sehingga rotasi pasti datang
+// sesudah kunci users dipegang logout. Rotasi harus menunggu, lalu gagal.
+func TestDatabaseTokenStore_Postgres_LogoutFirstMakesRotationFail(t *testing.T) {
+	db := newRotationTestDB(t)
+	store := NewDatabaseTokenStore(db)
+	ctx := context.Background()
+
+	for i := 0; i < 200; i++ {
+		resetRotationRound(t, db)
+		old := fmt.Sprintf("old-%d", i)
+		saveTestSessionToken(t, store, old, logoutTestSession)
+		saveTestSessionToken(t, store, fmt.Sprintf("other-%d", i), otherTestSession)
+
+		holder, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer holder.Rollback(ctx) //nolint:errcheck
+		if err := holder.Exec(ctx, "SELECT 1 FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE", old); err != nil {
+			t.Fatalf("tahan token lama: %v", err)
+		}
+
+		loggedOut := make(chan error, 1)
+		go func() {
+			loggedOut <- store.RevokeSession(ctx, rotationTestUserID, logoutTestSession, old)
+		}()
+		waitForLockWait(t, db, "(token_hash = $3 OR session_id = $4)")
+
+		rotated := make(chan error, 1)
+		go func() {
+			rotated <- store.RotateRefreshToken(ctx, old, newTestSessionToken(fmt.Sprintf("new-%d", i)))
+		}()
+		waitForLockWait(t, db, "FOR SHARE")
+
+		if err := holder.Rollback(ctx); err != nil {
+			t.Fatalf("lepas token lama: %v", err)
+		}
+		if err := <-loggedOut; err != nil {
+			t.Fatalf("putaran %d: RevokeSession = %v", i, err)
+		}
+		if err := <-rotated; !errors.Is(err, ErrRefreshTokenNotActive) {
+			t.Fatalf("putaran %d: rotasi sesudah logout = %v, harus ErrRefreshTokenNotActive", i, err)
+		}
+		assertLogoutRoundState(t, db, i)
+	}
+}
+
+// Rotasi sudah memegang kunci users saat logout datang. Logout harus menunggu
+// rotasi commit, lalu ikut mencabut token barunya karena sesinya sama.
+func TestDatabaseTokenStore_Postgres_RotationFirstLogoutRevokesNewToken(t *testing.T) {
+	db := newRotationTestDB(t)
+	store := NewDatabaseTokenStore(db)
+	ctx := context.Background()
+
+	for i := 0; i < 200; i++ {
+		resetRotationRound(t, db)
+		old := fmt.Sprintf("old-%d", i)
+		saveTestSessionToken(t, store, old, logoutTestSession)
+		saveTestSessionToken(t, store, fmt.Sprintf("other-%d", i), otherTestSession)
+
+		holder, err := db.Begin(ctx)
+		if err != nil {
+			t.Fatalf("begin: %v", err)
+		}
+		defer holder.Rollback(ctx) //nolint:errcheck
+		if err := holder.Exec(ctx, "SELECT 1 FROM refresh_tokens WHERE token_hash = $1 FOR UPDATE", old); err != nil {
+			t.Fatalf("tahan token lama: %v", err)
+		}
+
+		rotated := make(chan error, 1)
+		go func() {
+			rotated <- store.RotateRefreshToken(ctx, old, newTestSessionToken(fmt.Sprintf("new-%d", i)))
+		}()
+		waitForLockWait(t, db, "token_hash = $2 AND user_id = $3")
+
+		loggedOut := make(chan error, 1)
+		go func() {
+			loggedOut <- store.RevokeSession(ctx, rotationTestUserID, logoutTestSession, old)
+		}()
+		waitForLockWait(t, db, "FOR NO KEY UPDATE")
+
+		if err := holder.Rollback(ctx); err != nil {
+			t.Fatalf("lepas token lama: %v", err)
+		}
+		if err := <-rotated; err != nil {
+			t.Fatalf("putaran %d: rotasi = %v, harus berhasil", i, err)
+		}
+		if err := <-loggedOut; err != nil {
+			t.Fatalf("putaran %d: RevokeSession = %v", i, err)
+		}
+		assertLogoutRoundState(t, db, i)
+	}
+}
+
+func TestDatabaseTokenStore_Postgres_RotationRacingLogoutLeavesNoLiveSessionToken(t *testing.T) {
+	db := newRotationTestDB(t)
+	store := NewDatabaseTokenStore(db)
+	ctx := context.Background()
+
+	rotationWon := 0
+	for i := 0; i < 300; i++ {
+		resetRotationRound(t, db)
+		old := fmt.Sprintf("old-%d", i)
+		saveTestSessionToken(t, store, old, logoutTestSession)
+		saveTestSessionToken(t, store, fmt.Sprintf("other-%d", i), otherTestSession)
+
+		start := make(chan struct{})
+		var rotateErr, logoutErr error
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			rotateErr = store.RotateRefreshToken(ctx, old, newTestSessionToken(fmt.Sprintf("new-%d", i)))
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			logoutErr = store.RevokeSession(ctx, rotationTestUserID, logoutTestSession, old)
+		}()
+		close(start)
+		wg.Wait()
+
+		if logoutErr != nil {
+			t.Fatalf("putaran %d: RevokeSession = %v", i, logoutErr)
+		}
+		switch {
+		case rotateErr == nil:
+			rotationWon++
+		case errors.Is(rotateErr, ErrRefreshTokenNotActive):
+		default:
+			t.Fatalf("putaran %d: rotasi = %v", i, rotateErr)
+		}
+		assertLogoutRoundState(t, db, i)
+	}
+	t.Logf("rotasi menang %d dari 300 putaran", rotationWon)
+}
+
+func TestDatabaseTokenStore_SQLite_RevokeSession(t *testing.T) {
+	db, _ := NewSQLiteDatabase(DatabaseConfig{Database: ":memory:"})
+	defer db.Close()
+	if err := RunMigrations(db, append(GetUserMigrations(), GetTokenMigrations()...)); err != nil {
+		t.Fatalf("Migration failed: %v", err)
+	}
+	ctx := context.Background()
+	store := NewDatabaseTokenStore(db)
+	saveTestSessionToken(t, store, "old", logoutTestSession)
+	saveTestSessionToken(t, store, "other", otherTestSession)
+	saveTestRefreshToken(t, store, "legacy")
+
+	if err := store.RotateRefreshToken(ctx, "old", newTestSessionToken("new")); err != nil {
+		t.Fatalf("RotateRefreshToken: %v", err)
+	}
+	found, err := store.FindRefreshToken(ctx, "new")
+	if err != nil {
+		t.Fatalf("FindRefreshToken: %v", err)
+	}
+	if found.SessionID != logoutTestSession {
+		t.Errorf("SessionID = %q, harus %q", found.SessionID, logoutTestSession)
+	}
+
+	if err := store.RevokeSession(ctx, rotationTestUserID, logoutTestSession, "old"); err != nil {
+		t.Fatalf("RevokeSession: %v", err)
+	}
+	if n := liveSessionTokens(t, db, logoutTestSession); n != 0 {
+		t.Errorf("%d token sesi hidup sesudah logout dengan token yang sudah dirotasi", n)
+	}
+	if n := liveSessionTokens(t, db, otherTestSession); n != 1 {
+		t.Errorf("%d token sesi lain hidup, harus 1", n)
+	}
+
+	if err := store.RevokeSession(ctx, rotationTestUserID, "", "legacy"); err != nil {
+		t.Fatalf("RevokeSession token lama: %v", err)
+	}
+	legacy, err := store.FindRefreshToken(ctx, "legacy")
+	if err != nil {
+		t.Fatalf("FindRefreshToken: %v", err)
+	}
+	if legacy.RevokedAt == nil {
+		t.Error("token tanpa session_id tidak tercabut lewat hash-nya")
+	}
+	if n := liveSessionTokens(t, db, otherTestSession); n != 1 {
+		t.Errorf("logout token tanpa sesi ikut mencabut sesi lain")
+	}
+}

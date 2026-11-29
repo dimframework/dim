@@ -476,3 +476,45 @@ func TestAuthService_ResetPasswordRevokesTokensAndIsSingleUse(t *testing.T) {
 		t.Errorf("ResetPassword kedua = %v, harus AppError 400", err)
 	}
 }
+
+func TestAuthService_LogoutRevokesRotatedTokensOfSameSessionOnly(t *testing.T) {
+	userStore := NewMockUserStore()
+	tokenStore := NewMockTokenStore()
+	config := &JWTConfig{
+		HMACSecret:         "test-secret",
+		SigningMethod:      "HS256",
+		AccessTokenExpiry:  15 * time.Minute,
+		RefreshTokenExpiry: 7 * 24 * time.Hour,
+	}
+	hashedPassword, _ := HashPassword("ValidPass123!")
+	userStore.AddUser(&MockUser{ID: "1", Email: "test@example.com", Password: hashedPassword})
+
+	service, err := NewAuthService(userStore, tokenStore, nil, config)
+	if err != nil {
+		t.Fatalf("NewAuthService error: %v", err)
+	}
+	ctx := context.Background()
+
+	_, original, err := service.Login(ctx, "test@example.com", "ValidPass123!")
+	if err != nil {
+		t.Fatalf("Login error: %v", err)
+	}
+	_, otherDevice, err := service.Login(ctx, "test@example.com", "ValidPass123!")
+	if err != nil {
+		t.Fatalf("Login kedua error: %v", err)
+	}
+	_, rotated, err := service.RefreshToken(ctx, original)
+	if err != nil {
+		t.Fatalf("RefreshToken error: %v", err)
+	}
+
+	if err := service.Logout(ctx, original); err != nil {
+		t.Fatalf("Logout error: %v", err)
+	}
+	if _, _, err := service.RefreshToken(ctx, rotated); err == nil {
+		t.Error("token hasil rotasi masih hidup sesudah logout dengan token pendahulunya")
+	}
+	if _, _, err := service.RefreshToken(ctx, otherDevice); err != nil {
+		t.Errorf("sesi di perangkat lain ikut tercabut: %v", err)
+	}
+}
