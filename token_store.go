@@ -20,6 +20,7 @@ type RefreshToken struct {
 	ID        int64      `json:"id"`
 	UserID    string     `json:"user_id"`
 	TokenHash string     `json:"-"`
+	SessionID string     `json:"-"`
 	UserAgent string     `json:"user_agent"`
 	IPAddress string     `json:"ip_address"`
 	ExpiresAt time.Time  `json:"expires_at"`
@@ -54,12 +55,19 @@ type PasswordResetToken struct {
 // rotasi commit, lalu melihat token barunya. Pencabutan tanpa kunci users,
 // misalnya UPDATE refresh_tokens ... WHERE user_id = $1 saja, bisa berjalan di
 // tengah rotasi dan meninggalkan token baru yang hidup. RevokeAllUserTokens dan
-// ResetPassword milik DatabaseTokenStore sudah memenuhi syarat ini.
+// ResetPassword milik DatabaseTokenStore sudah memenuhi syarat ini, begitu pula
+// RevokeSession untuk satu sesi.
 type TokenStore interface {
 	SaveRefreshToken(ctx context.Context, token *RefreshToken) error
 	FindRefreshToken(ctx context.Context, tokenHash string) (*RefreshToken, error)
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
 	RevokeAllUserTokens(ctx context.Context, userID string) error
+
+	// RevokeSession mencabut semua refresh token aktif milik userID yang
+	// sessionID-nya sama, ditambah token bertanda tokenHash. Token hasil rotasi
+	// mewarisi sessionID, jadi token yang lahir dari rotasi yang berlomba ikut
+	// tercabut. Harus memenuhi kontrak pencabut di atas.
+	RevokeSession(ctx context.Context, userID, sessionID, tokenHash string) error
 
 	// RotateRefreshToken mencabut token lama dan menyimpan newToken secara
 	// atomik. Token lama hanya dicabut bila masih aktif dan milik
@@ -106,8 +114,8 @@ func (s *DatabaseTokenStore) SaveRefreshToken(ctx context.Context, token *Refres
 
 func (s *DatabaseTokenStore) saveRefreshToken(ctx context.Context, q rowQuerier, token *RefreshToken) error {
 	now := time.Now().UTC().Truncate(time.Second)
-	query := `INSERT INTO refresh_tokens (user_id, token_hash, user_agent, ip_address, expires_at, created_at)
-		 VALUES ($1, $2, $3, $4, $5, $6)
+	query := `INSERT INTO refresh_tokens (user_id, token_hash, user_agent, ip_address, expires_at, created_at, session_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, NULLIF($7, ''))
 		 RETURNING id, created_at`
 
 	err := q.QueryRow(ctx, s.db.Rebind(query),
@@ -117,6 +125,7 @@ func (s *DatabaseTokenStore) saveRefreshToken(ctx context.Context, q rowQuerier,
 		token.IPAddress,
 		token.ExpiresAt.UTC().Truncate(time.Second),
 		now,
+		token.SessionID,
 	).Scan(&token.ID, &token.CreatedAt)
 
 	if err != nil {
@@ -130,11 +139,11 @@ func (s *DatabaseTokenStore) saveRefreshToken(ctx context.Context, q rowQuerier,
 // FindRefreshToken finds a refresh token by hash.
 func (s *DatabaseTokenStore) FindRefreshToken(ctx context.Context, tokenHash string) (*RefreshToken, error) {
 	token := &RefreshToken{}
-	query := `SELECT id, user_id, token_hash, user_agent, ip_address, expires_at, created_at, revoked_at
+	query := `SELECT id, user_id, token_hash, COALESCE(session_id, ''), user_agent, ip_address, expires_at, created_at, revoked_at
 		 FROM refresh_tokens WHERE token_hash = $1`
 
 	err := s.db.QueryRow(ctx, s.db.Rebind(query), tokenHash).Scan(
-		&token.ID, &token.UserID, &token.TokenHash, &token.UserAgent, &token.IPAddress,
+		&token.ID, &token.UserID, &token.TokenHash, &token.SessionID, &token.UserAgent, &token.IPAddress,
 		&token.ExpiresAt, &token.CreatedAt, &token.RevokedAt,
 	)
 
@@ -176,6 +185,28 @@ func (s *DatabaseTokenStore) RevokeAllUserTokens(ctx context.Context, userID str
 	})
 	if err != nil {
 		return fmt.Errorf("failed to revoke all user tokens: %w", err)
+	}
+
+	return nil
+}
+
+// RevokeSession mencabut satu garis sesi. Di PostgreSQL, baris users pemilik
+// dikunci FOR NO KEY UPDATE lebih dulu dalam satu transaksi, sehingga rotasi
+// sesi itu yang sedang berjalan selesai dulu dan token barunya ikut dicabut.
+// tokenHash menjangkau token yang disimpan sebelum kolom session_id ada.
+func (s *DatabaseTokenStore) RevokeSession(ctx context.Context, userID, sessionID, tokenHash string) error {
+	err := s.db.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if s.db.DriverName() == "postgres" {
+			if err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID); err != nil {
+				return err
+			}
+		}
+		query := `UPDATE refresh_tokens SET revoked_at = $1
+			 WHERE user_id = $2 AND revoked_at IS NULL AND (token_hash = $3 OR session_id = $4)`
+		return tx.Exec(ctx, s.db.Rebind(query), time.Now().UTC().Truncate(time.Second), userID, tokenHash, sessionID)
+	})
+	if err != nil {
+		return fmt.Errorf("failed to revoke session: %w", err)
 	}
 
 	return nil
@@ -347,6 +378,20 @@ func (s *MockTokenStore) RevokeAllUserTokens(ctx context.Context, userID string)
 	now := time.Now()
 	for _, token := range s.refreshTokens {
 		if token.UserID == userID && token.RevokedAt == nil {
+			token.RevokedAt = &now
+		}
+	}
+	return nil
+}
+
+// RevokeSession revokes all tokens of one session in mock store.
+func (s *MockTokenStore) RevokeSession(ctx context.Context, userID, sessionID, tokenHash string) error {
+	now := time.Now()
+	for hash, token := range s.refreshTokens {
+		if token.UserID != userID || token.RevokedAt != nil {
+			continue
+		}
+		if hash == tokenHash || (sessionID != "" && token.SessionID == sessionID) {
 			token.RevokedAt = &now
 		}
 	}

@@ -26,7 +26,29 @@ func GetTokenMigrations() []Migration {
 			Up:      CreateTokenBlocklistTable,
 			Down:    DropTokenBlocklistTable,
 		},
+		{
+			Version: 7,
+			Name:    "add_refresh_tokens_session_id",
+			Up:      AddRefreshTokensSessionID,
+			Down:    DropRefreshTokensSessionID,
+		},
 	}
+}
+
+// AddRefreshTokensSessionID menambah kolom session_id ke refresh_tokens, berisi
+// claim sid refresh token. Token hasil rotasi mewarisi sid yang sama, sehingga
+// kolom ini menandai satu garis sesi. Baris lama bernilai NULL.
+func AddRefreshTokensSessionID(db Database) error {
+	query := "ALTER TABLE refresh_tokens ADD COLUMN IF NOT EXISTS session_id VARCHAR(255)"
+	if db.DriverName() == "sqlite" {
+		query = "ALTER TABLE refresh_tokens ADD COLUMN session_id TEXT"
+	}
+	return db.Exec(context.Background(), query)
+}
+
+// DropRefreshTokensSessionID menghapus kolom session_id dari refresh_tokens.
+func DropRefreshTokensSessionID(db Database) error {
+	return db.Exec(context.Background(), "ALTER TABLE refresh_tokens DROP COLUMN session_id")
 }
 
 // CreateRefreshTokensTable membuat refresh_tokens table.
