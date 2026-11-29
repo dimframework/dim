@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [v0.17.0] - 2026-11-29
+
 ### Changed
 - **BREAKING: `TokenStore` mendapat method `RevokeSession(ctx, userID, sessionID, tokenHash)`.** Implementasi `TokenStore` milik aplikasi harus menambahkannya. `DatabaseTokenStore` dan `MockTokenStore` sudah mengimplementasikannya. `AuthService.Logout` kini memakainya, bukan `RevokeRefreshToken`.
 - **`RefreshToken.SessionID`** menyimpan claim `sid` refresh token. `Login` dan `RefreshToken` mengisinya, dan token hasil rotasi mewarisi `sid` pendahulunya, sehingga satu sesi menjadi satu garis token. Field ini tidak ikut diserialisasi ke JSON.
