@@ -2,6 +2,7 @@ package dim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -176,6 +177,10 @@ func (s *AuthService) Login(ctx context.Context, email, password string) (string
 
 // RefreshToken memperbarui access token menggunakan refresh token yang valid.
 // Method ini akan membatalkan refresh token lama dan mengeluarkan pasangan token baru (Token Rotation).
+// Pencabutan token lama dan penyimpanan token baru terjadi atomik lewat
+// TokenStore.RotateRefreshToken: dari dua refresh serentak dengan token yang
+// sama, hanya satu yang berhasil. Lihat TokenStore untuk syarat pencabutan
+// massal milik aplikasi.
 //
 // Parameters:
 //   - ctx: context request
@@ -240,10 +245,7 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshTokenStr string) 
 		return "", "", NewAppError("Gagal membuat refresh token", 500)
 	}
 
-	// Revoke old refresh token
-	_ = s.tokenStore.RevokeRefreshToken(ctx, refreshTokenHash)
-
-	// Store new refresh token hash
+	// Revoke old refresh token and store the new one atomically
 	newRefreshTokenHash := GenerateTokenHash(newRefreshToken)
 	newRefreshTokenEntity := &RefreshToken{
 		UserID:    user.GetID(),
@@ -251,7 +253,10 @@ func (s *AuthService) RefreshToken(ctx context.Context, refreshTokenStr string) 
 		ExpiresAt: time.Now().Add(7 * 24 * time.Hour).UTC().Truncate(time.Second),
 	}
 
-	if err := s.tokenStore.SaveRefreshToken(ctx, newRefreshTokenEntity); err != nil {
+	if err := s.tokenStore.RotateRefreshToken(ctx, refreshTokenHash, newRefreshTokenEntity); err != nil {
+		if errors.Is(err, ErrRefreshTokenNotActive) {
+			return "", "", NewAppError("Refresh token tidak valid", 401)
+		}
 		return "", "", NewAppError("Gagal menyimpan refresh token", 500)
 	}
 
@@ -302,7 +307,9 @@ func (s *AuthService) RequestPasswordReset(ctx context.Context, email string) (s
 }
 
 // ResetPassword mereset password pengguna menggunakan token reset yang valid.
-// Setelah berhasil, semua refresh token pengguna akan dihapus untuk alasan keamanan.
+// Penandaan token reset, penggantian password, dan pencabutan semua refresh
+// token pengguna terjadi dalam satu operasi atomik lewat TokenStore.ResetPassword,
+// bukan lewat AuthUserStore.Update.
 func (s *AuthService) ResetPassword(ctx context.Context, resetTokenStr, newPassword string) error {
 	// Validate input
 	v := NewValidator().
@@ -336,31 +343,19 @@ func (s *AuthService) ResetPassword(ctx context.Context, resetTokenStr, newPassw
 		return NewAppError("Token reset sudah pernah digunakan", 400)
 	}
 
-	// Get user
-	user, err := s.userStore.FindByID(ctx, resetToken.UserID)
-	if err != nil {
-		return NewAppError("Pengguna tidak ditemukan", 404)
-	}
-
 	// Hash new password
 	passwordHash, err := HashPassword(newPassword)
 	if err != nil {
 		return NewAppError("Gagal memproses password hash", 500)
 	}
 
-	// Update user password
-	user.SetPassword(passwordHash)
-	if err := s.userStore.Update(ctx, user); err != nil {
+	// Mark reset token as used, update password, and revoke all user's refresh tokens atomically
+	if err := s.tokenStore.ResetPassword(ctx, resetTokenHash, passwordHash); err != nil {
+		if errors.Is(err, ErrPasswordResetTokenNotActive) {
+			return NewAppError("Token reset tidak valid atau kadaluarsa", 400)
+		}
 		return NewAppError("Gagal memperbarui password", 500)
 	}
-
-	// Mark reset token as used
-	if err := s.tokenStore.MarkPasswordResetUsed(ctx, resetTokenHash); err != nil {
-		return NewAppError("Gagal menandai token reset", 500)
-	}
-
-	// Revoke all user's refresh tokens for security
-	_ = s.tokenStore.RevokeAllUserTokens(ctx, user.GetID())
 
 	return nil
 }
