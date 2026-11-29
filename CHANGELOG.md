@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+---
+
+## [v0.16.0] - 2026-11-29
+
 ### Changed
 - **BREAKING: `TokenStore` mendapat dua method baru**, `RotateRefreshToken(ctx, oldTokenHash, newToken)` dan `ResetPassword(ctx, resetTokenHash, passwordHash)`. Implementasi `TokenStore` milik aplikasi harus menambahkan keduanya. `DatabaseTokenStore` dan `MockTokenStore` sudah mengimplementasikannya. Sentinel `ErrRefreshTokenNotActive` dan `ErrPasswordResetTokenNotActive` menandai token yang tidak aktif.
 - **`AuthService.ResetPassword` tidak lagi memanggil `AuthUserStore.FindByID` dan `AuthUserStore.Update`.** Password diganti oleh `TokenStore.ResetPassword` di transaksi yang sama dengan pencabutan token. `DatabaseTokenStore` menulis kolom `users.password`; aplikasi yang menyimpan password di tempat lain perlu `TokenStore` sendiri.
