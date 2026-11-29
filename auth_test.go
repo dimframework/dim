@@ -435,3 +435,44 @@ func TestWithClaimsProvider(t *testing.T) {
 		t.Errorf("Expected workspace_id 'workspace-456' after refresh, got %v", newClaims["workspace_id"])
 	}
 }
+
+func TestAuthService_ResetPasswordRevokesTokensAndIsSingleUse(t *testing.T) {
+	userStore := NewMockUserStore()
+	tokenStore := NewMockTokenStore()
+	config := &JWTConfig{
+		HMACSecret:         "test-secret",
+		SigningMethod:      "HS256",
+		AccessTokenExpiry:  15 * time.Minute,
+		RefreshTokenExpiry: 7 * 24 * time.Hour,
+	}
+	hashedPassword, _ := HashPassword("ValidPass123!")
+	userStore.AddUser(&MockUser{ID: "1", Email: "test@example.com", Password: hashedPassword})
+
+	service, err := NewAuthService(userStore, tokenStore, nil, config)
+	if err != nil {
+		t.Fatalf("NewAuthService error: %v", err)
+	}
+	ctx := context.Background()
+
+	_, refreshToken, err := service.Login(ctx, "test@example.com", "ValidPass123!")
+	if err != nil {
+		t.Fatalf("Login error: %v", err)
+	}
+	resetToken, err := service.RequestPasswordReset(ctx, "test@example.com")
+	if err != nil {
+		t.Fatalf("RequestPasswordReset error: %v", err)
+	}
+
+	if err := service.ResetPassword(ctx, resetToken, "NewValidPass123!"); err != nil {
+		t.Fatalf("ResetPassword error: %v", err)
+	}
+	if _, _, err := service.RefreshToken(ctx, refreshToken); err == nil {
+		t.Error("refresh token lama masih bisa dipakai sesudah ResetPassword")
+	}
+
+	err = service.ResetPassword(ctx, resetToken, "OtherValidPass123!")
+	var appErr *AppError
+	if !errors.As(err, &appErr) || appErr.StatusCode != 400 {
+		t.Errorf("ResetPassword kedua = %v, harus AppError 400", err)
+	}
+}

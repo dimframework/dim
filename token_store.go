@@ -2,9 +2,18 @@ package dim
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 )
+
+// ErrRefreshTokenNotActive dikembalikan RotateRefreshToken bila token lama tidak
+// ada, sudah dicabut, atau sudah kedaluwarsa saat dicabut.
+var ErrRefreshTokenNotActive = errors.New("dim: refresh token tidak aktif")
+
+// ErrPasswordResetTokenNotActive dikembalikan ResetPassword bila token reset
+// tidak ada, sudah dipakai, atau sudah kedaluwarsa.
+var ErrPasswordResetTokenNotActive = errors.New("dim: token reset password tidak aktif")
 
 // RefreshToken represents a refresh token entity
 type RefreshToken struct {
@@ -29,15 +38,49 @@ type PasswordResetToken struct {
 }
 
 // TokenStore defines the interface for token storage operations
+//
+// Rotasi dan pencabutan massal harus berurutan per User. Di DatabaseTokenStore
+// (PostgreSQL), RotateRefreshToken mengunci baris users pemilik token dengan
+// FOR SHARE sebelum mencabut token lama, lalu menyimpan token baru di transaksi
+// yang sama. Pencabut milik aplikasi wajib memenuhi syarat berikut agar tidak
+// ada token hidup sesudah pencabutannya commit:
+//
+//   - Kunci baris users pemilik dengan FOR UPDATE atau FOR NO KEY UPDATE
+//     (misalnya lewat UPDATE users ... WHERE id = $1) lebih dulu.
+//   - Cabut token di transaksi yang sama, dalam pernyataan sesudah kunci didapat.
+//
+// Pencabut yang mengunci lebih dulu membuat rotasi menunggu, lalu rotasi
+// melihat tokennya sudah dicabut. Pencabut yang datang belakangan menunggu
+// rotasi commit, lalu melihat token barunya. Pencabutan tanpa kunci users,
+// misalnya UPDATE refresh_tokens ... WHERE user_id = $1 saja, bisa berjalan di
+// tengah rotasi dan meninggalkan token baru yang hidup. RevokeAllUserTokens dan
+// ResetPassword milik DatabaseTokenStore sudah memenuhi syarat ini.
 type TokenStore interface {
 	SaveRefreshToken(ctx context.Context, token *RefreshToken) error
 	FindRefreshToken(ctx context.Context, tokenHash string) (*RefreshToken, error)
 	RevokeRefreshToken(ctx context.Context, tokenHash string) error
 	RevokeAllUserTokens(ctx context.Context, userID string) error
 
+	// RotateRefreshToken mencabut token lama dan menyimpan newToken secara
+	// atomik. Token lama hanya dicabut bila masih aktif dan milik
+	// newToken.UserID; bila tidak, ErrRefreshTokenNotActive dikembalikan dan
+	// newToken tidak disimpan.
+	RotateRefreshToken(ctx context.Context, oldTokenHash string, newToken *RefreshToken) error
+
 	SavePasswordResetToken(ctx context.Context, token *PasswordResetToken) error
 	FindPasswordResetToken(ctx context.Context, tokenHash string) (*PasswordResetToken, error)
 	MarkPasswordResetUsed(ctx context.Context, tokenHash string) error
+
+	// ResetPassword menandai token reset terpakai, mengganti hash password
+	// User pemiliknya, dan mencabut semua refresh token User itu secara
+	// atomik. Token reset yang tidak aktif menghasilkan
+	// ErrPasswordResetTokenNotActive tanpa perubahan apa pun.
+	ResetPassword(ctx context.Context, resetTokenHash, passwordHash string) error
+}
+
+// rowQuerier dipenuhi Database maupun Tx.
+type rowQuerier interface {
+	QueryRow(ctx context.Context, query string, args ...interface{}) Row
 }
 
 // DatabaseTokenStore is the SQL implementation of TokenStore (PostgreSQL & SQLite)
@@ -58,12 +101,16 @@ func NewPostgresTokenStore(db Database) *DatabaseTokenStore {
 
 // SaveRefreshToken saves a refresh token to the database.
 func (s *DatabaseTokenStore) SaveRefreshToken(ctx context.Context, token *RefreshToken) error {
+	return s.saveRefreshToken(ctx, s.db, token)
+}
+
+func (s *DatabaseTokenStore) saveRefreshToken(ctx context.Context, q rowQuerier, token *RefreshToken) error {
 	now := time.Now().UTC().Truncate(time.Second)
 	query := `INSERT INTO refresh_tokens (user_id, token_hash, user_agent, ip_address, expires_at, created_at)
 		 VALUES ($1, $2, $3, $4, $5, $6)
 		 RETURNING id, created_at`
 
-	err := s.db.QueryRow(ctx, s.db.Rebind(query),
+	err := q.QueryRow(ctx, s.db.Rebind(query),
 		token.UserID,
 		token.TokenHash,
 		token.UserAgent,
@@ -115,16 +162,89 @@ func (s *DatabaseTokenStore) RevokeRefreshToken(ctx context.Context, tokenHash s
 }
 
 // RevokeAllUserTokens revokes all refresh tokens for a specific user.
+// Di PostgreSQL, baris users pemilik dikunci FOR NO KEY UPDATE lebih dulu dalam
+// satu transaksi, sehingga rotasi yang sedang berjalan selesai dulu dan token
+// barunya ikut dicabut.
 func (s *DatabaseTokenStore) RevokeAllUserTokens(ctx context.Context, userID string) error {
-	query := `UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`
-
-	err := s.db.Exec(ctx, s.db.Rebind(query), time.Now().UTC().Truncate(time.Second), userID)
-
+	err := s.db.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if s.db.DriverName() == "postgres" {
+			if err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR NO KEY UPDATE`, userID); err != nil {
+				return err
+			}
+		}
+		return s.revokeAllUserTokens(ctx, tx, userID)
+	})
 	if err != nil {
 		return fmt.Errorf("failed to revoke all user tokens: %w", err)
 	}
 
 	return nil
+}
+
+func (s *DatabaseTokenStore) revokeAllUserTokens(ctx context.Context, tx Tx, userID string) error {
+	query := `UPDATE refresh_tokens SET revoked_at = $1 WHERE user_id = $2 AND revoked_at IS NULL`
+	return tx.Exec(ctx, s.db.Rebind(query), time.Now().UTC().Truncate(time.Second), userID)
+}
+
+// RotateRefreshToken mencabut token lama lewat compare-and-set dan menyimpan
+// newToken dalam satu transaksi. Di PostgreSQL, baris users pemilik dikunci
+// FOR SHARE lebih dulu (lihat kontrak di TokenStore). Di SQLite tidak ada
+// penguncian baris; kebenarannya bertumpu pada SQLite yang hanya mengizinkan
+// satu penulis sekaligus, dan pernyataan pertama transaksinya adalah UPDATE.
+func (s *DatabaseTokenStore) RotateRefreshToken(ctx context.Context, oldTokenHash string, newToken *RefreshToken) error {
+	return s.db.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		if s.db.DriverName() == "postgres" {
+			if err := tx.Exec(ctx, `SELECT 1 FROM users WHERE id = $1 FOR SHARE`, newToken.UserID); err != nil {
+				return fmt.Errorf("failed to lock user: %w", err)
+			}
+		}
+
+		now := time.Now().UTC().Truncate(time.Second)
+		query := `UPDATE refresh_tokens SET revoked_at = $1
+			 WHERE token_hash = $2 AND user_id = $3 AND revoked_at IS NULL AND expires_at > $4
+			 RETURNING id`
+		var id int64
+		err := tx.QueryRow(ctx, s.db.Rebind(query), now, oldTokenHash, newToken.UserID, now).Scan(&id)
+		if isNoRows(err) {
+			return ErrRefreshTokenNotActive
+		}
+		if err != nil {
+			return fmt.Errorf("failed to revoke refresh token: %w", err)
+		}
+
+		return s.saveRefreshToken(ctx, tx, newToken)
+	})
+}
+
+// ResetPassword menandai token reset terpakai lewat compare-and-set, lalu
+// mengganti users.password dan mencabut semua refresh token pemiliknya dalam
+// satu transaksi. UPDATE users mengunci baris pemilik sebelum pencabutan,
+// sesuai kontrak di TokenStore. Aplikasi yang menyimpan password di luar
+// kolom users.password perlu TokenStore sendiri.
+func (s *DatabaseTokenStore) ResetPassword(ctx context.Context, resetTokenHash, passwordHash string) error {
+	return s.db.WithTx(ctx, func(ctx context.Context, tx Tx) error {
+		now := time.Now().UTC().Truncate(time.Second)
+		query := `UPDATE password_reset_tokens SET used_at = $1
+			 WHERE token_hash = $2 AND used_at IS NULL AND expires_at > $3
+			 RETURNING user_id`
+		var userID string
+		err := tx.QueryRow(ctx, s.db.Rebind(query), now, resetTokenHash, now).Scan(&userID)
+		if isNoRows(err) {
+			return ErrPasswordResetTokenNotActive
+		}
+		if err != nil {
+			return fmt.Errorf("failed to mark password reset token as used: %w", err)
+		}
+
+		if err := tx.Exec(ctx, s.db.Rebind(`UPDATE users SET password = $1 WHERE id = $2`), passwordHash, userID); err != nil {
+			return fmt.Errorf("failed to update password: %w", err)
+		}
+
+		if err := s.revokeAllUserTokens(ctx, tx, userID); err != nil {
+			return fmt.Errorf("failed to revoke all user tokens: %w", err)
+		}
+		return nil
+	})
 }
 
 // SavePasswordResetToken saves a password reset token to the database.
@@ -231,6 +351,29 @@ func (s *MockTokenStore) RevokeAllUserTokens(ctx context.Context, userID string)
 		}
 	}
 	return nil
+}
+
+// RotateRefreshToken revokes the old token and saves newToken in mock store.
+func (s *MockTokenStore) RotateRefreshToken(ctx context.Context, oldTokenHash string, newToken *RefreshToken) error {
+	old, exists := s.refreshTokens[oldTokenHash]
+	if !exists || old.RevokedAt != nil || old.UserID != newToken.UserID || !time.Now().Before(old.ExpiresAt) {
+		return ErrRefreshTokenNotActive
+	}
+	now := time.Now()
+	old.RevokedAt = &now
+	return s.SaveRefreshToken(ctx, newToken)
+}
+
+// ResetPassword marks the reset token used and revokes all user tokens in mock store.
+// Mock store tidak menyimpan User, jadi passwordHash tidak disimpan di mana pun.
+func (s *MockTokenStore) ResetPassword(ctx context.Context, resetTokenHash, passwordHash string) error {
+	token, exists := s.resetTokens[resetTokenHash]
+	if !exists || token.UsedAt != nil || !time.Now().Before(token.ExpiresAt) {
+		return ErrPasswordResetTokenNotActive
+	}
+	now := time.Now()
+	token.UsedAt = &now
+	return s.RevokeAllUserTokens(ctx, token.UserID)
 }
 
 // SavePasswordResetToken saves a password reset token in mock store.

@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- **BREAKING: `TokenStore` mendapat dua method baru**, `RotateRefreshToken(ctx, oldTokenHash, newToken)` dan `ResetPassword(ctx, resetTokenHash, passwordHash)`. Implementasi `TokenStore` milik aplikasi harus menambahkan keduanya. `DatabaseTokenStore` dan `MockTokenStore` sudah mengimplementasikannya. Sentinel `ErrRefreshTokenNotActive` dan `ErrPasswordResetTokenNotActive` menandai token yang tidak aktif.
+- **`AuthService.ResetPassword` tidak lagi memanggil `AuthUserStore.FindByID` dan `AuthUserStore.Update`.** Password diganti oleh `TokenStore.ResetPassword` di transaksi yang sama dengan pencabutan token. `DatabaseTokenStore` menulis kolom `users.password`; aplikasi yang menyimpan password di tempat lain perlu `TokenStore` sendiri.
+
+### Fixed
+- **Rotasi refresh token kini atomik.** Closes [#33](https://github.com/dimframework/dim/issues/33).
+  - Sebelumnya `AuthService.RefreshToken` membaca token, mencabutnya dengan galat yang diabaikan, lalu menyimpan token baru, tanpa transaksi. Dua refresh serentak dengan token yang sama sama-sama lolos dan melahirkan dua sesi hidup.
+  - `RotateRefreshToken` mencabut token lama lewat compare-and-set (`UPDATE … WHERE token_hash = $2 AND user_id = $3 AND revoked_at IS NULL AND expires_at > $4 RETURNING id`) dan menyimpan token baru di transaksi yang sama. Nol baris berarti 401 tanpa token baru. Galat pencabutan tidak lagi diabaikan.
+- **Pencabutan massal tidak lagi tertinggal oleh rotasi yang sedang berjalan.** Pencabutan bisa jatuh di antara pembacaan dan penyimpanan milik refresh, sehingga token baru tersimpan sesudah pencabutan dan sesinya bertahan, termasuk sesudah `ResetPassword` bawaan.
+  - Di PostgreSQL, rotasi mengunci baris `users` pemilik dengan `FOR SHARE` sebelum compare-and-set. `RevokeAllUserTokens` kini mengunci baris itu dengan `FOR NO KEY UPDATE` dalam satu transaksi sebelum mencabut.
+  - `ResetPassword` bawaan kini satu transaksi: token reset ditandai terpakai lewat compare-and-set (sekaligus mencegah token reset dipakai dua kali secara serentak), `UPDATE users` mengganti password dan mengunci barisnya, lalu semua refresh token dicabut.
+  - **Syarat bagi pencabut milik aplikasi**: kunci baris `users` pemilik dengan `FOR UPDATE` atau `FOR NO KEY UPDATE` (misalnya `UPDATE users … WHERE id = $1`), lalu cabut token di transaksi yang sama. `UPDATE refresh_tokens SET revoked_at = … WHERE user_id = $1` tanpa kunci itu masih bisa meninggalkan token hidup. Kontraknya tertulis di dokumentasi `TokenStore`.
+  - SQLite tidak punya penguncian baris. Kebenarannya bertumpu pada SQLite yang hanya mengizinkan satu penulis sekaligus; transaksi rotasi dan reset diawali `UPDATE`.
+
 ---
 
 ## [v0.15.0] - 2026-10-23
